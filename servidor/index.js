@@ -28,7 +28,7 @@ const QRCode = require('qrcode');
 const qrcodeTerminal = require('qrcode-terminal');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 
-const VERSION = '4.0.0';
+const VERSION = '4.0.1';
 const PORT = Number(process.env.PORT || 3000);
 const API_KEY = process.env.NODE_API_KEY || '';
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || '.wwebjs_auth');
@@ -163,6 +163,7 @@ class Sesion {
 
     this.bitacora = [];
     this.navegadoresVigilados = new WeakSet();
+    this.paginasVigiladas = new WeakSet();
     // Un envio a la vez por numero: WhatsApp Web no tolera bien envios en paralelo.
     this.cola = Promise.resolve();
     this.vigilante = setInterval(() => this.revisar(), REVISION_MS);
@@ -362,6 +363,20 @@ class Sesion {
     });
   }
 
+  // Los errores de la propia pagina de WhatsApp Web quedan en la bitacora: si no
+  // llega al QR, ahi se ve por que (pocos por cliente, para no llenar los logs).
+  vigilarPagina(c, gen) {
+    const pagina = c && c.pupPage;
+    if (!pagina || typeof pagina.on !== 'function' || this.paginasVigiladas.has(pagina)) return;
+    this.paginasVigiladas.add(pagina);
+    let avisos = 0;
+    pagina.on('pageerror', (e) => {
+      if (gen !== this.generacion || avisos >= 5) return;
+      avisos += 1;
+      this.anotar(`error en la pagina de WhatsApp Web: ${texto(e)}`);
+    });
+  }
+
   arrancar() {
     if (this.inactiva) return;
     this.generacion += 1;
@@ -479,13 +494,22 @@ class Sesion {
     try {
       return await conLimite(
         pagina.evaluate(() => {
-          let socket = null;
-          try {
-            socket = window.require('WAWebSocketModel').Socket;
-          } catch (_) {
-            socket = null;
+          // Mientras WhatsApp Web arranca no se le pide ningun modulo: pedirlo antes
+          // de tiempo puede dejarlo danado y la pagina nunca llega a mostrar el QR.
+          // Se usa lo que la libreria ya dejo a la vista (AuthStore) y, solo con la
+          // pagina arrancada (la misma senal que espera la libreria), el modulo.
+          const arranco = !!(window.Debug && typeof window.Debug.VERSION !== 'undefined');
+          let socket = (window.AuthStore && window.AuthStore.AppState) || null;
+          if (!socket && arranco) {
+            try {
+              socket = window.require('WAWebSocketModel').Socket;
+            } catch (_) {
+              socket = null;
+            }
           }
           return {
+            carga: typeof document !== 'undefined' ? document.readyState : null,
+            arranco,
             estado: socket && typeof socket.state === 'string' ? socket.state : null,
             sincronizado: !!socket && socket.hasSynced === true,
             utilidades: typeof window.WWebJS !== 'undefined',
@@ -508,11 +532,14 @@ class Sesion {
     try {
       const hecho = await conLimite(
         this.client.pupPage.evaluate(() => {
-          let socket = null;
-          try {
-            socket = window.require('WAWebSocketModel').Socket;
-          } catch (_) {
-            socket = null;
+          const arranco = !!(window.Debug && typeof window.Debug.VERSION !== 'undefined');
+          let socket = (window.AuthStore && window.AuthStore.AppState) || null;
+          if (!socket && arranco) {
+            try {
+              socket = window.require('WAWebSocketModel').Socket;
+            } catch (_) {
+              socket = null;
+            }
           }
           const falta = typeof window.WWebJS === 'undefined';
           if (socket && socket.hasSynced === true && falta && typeof window.onAppStateHasSyncedEvent === 'function') {
@@ -547,6 +574,7 @@ class Sesion {
     const cambio = () => gen !== this.generacion || this.reinicio || this.inactiva;
     try {
       this.vigilarNavegador(this.client, gen);
+      this.vigilarPagina(this.client, gen);
       if (this.estado === 'listo') return;
 
       const pagina = await this.sondear();

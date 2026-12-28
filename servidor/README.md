@@ -86,11 +86,22 @@ Desde la 3.1 el servicio se recupera solo:
   sesion que alguna vez funciono nunca se borra sola.
 - Un error interno de la libreria ya no tumba el proceso.
 
+El vigilante no le pide nada a la pagina mientras WhatsApp Web arranca (hasta que existe
+`window.Debug.VERSION`, la misma senal que espera la libreria): pedirle un modulo antes de tiempo
+puede dejarla danada y entonces nunca muestra el QR.
+
 Para forzarlo a mano: el boton **Generar un codigo nuevo** de eventos-app, o
 
 ```bash
 docker restart whatsapp
 docker logs --tail 100 whatsapp
+```
+
+Para ver que esta pasando con cada numero abierto (estado, ultimo error, como va la pagina y los
+ultimos eventos; no muestra la clave ni numeros de telefono):
+
+```bash
+docker exec whatsapp node -e "const h={headers:{Authorization:'Bearer '+process.env.NODE_API_KEY}},u='http://127.0.0.1:3000/sessions';fetch(u,h).then(r=>r.json()).then(async d=>{for(const s of d.sessions)console.log(JSON.stringify(await (await fetch(u+'/'+s.id+'/diagnostico',h)).json(),null,1))})"
 ```
 
 ## Variables
