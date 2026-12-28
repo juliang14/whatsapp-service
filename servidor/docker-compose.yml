@@ -18,6 +18,11 @@ services:
       MAX_MEDIA_MB: ${MAX_MEDIA_MB:-64}
       # Cuanto espera la libreria a WhatsApp Web al abrir y al vincular (ms).
       AUTH_TIMEOUT_MS: ${AUTH_TIMEOUT_MS:-180000}
+      # Cuantos numeros pueden estar abiertos a la vez. Cada uno es un navegador
+      # (unos cientos de MB de memoria): subirlo solo si el servidor aguanta.
+      MAX_SESSIONS: ${MAX_SESSIONS:-4}
+      # Numero general (rutas /qr, /send... que usa n8n): auto, on u off.
+      GENERAL_SESSION: ${GENERAL_SESSION:-auto}
     volumes:
       - wa_auth:/app/.wwebjs_auth
       - wa_cache:/app/.wwebjs_cache

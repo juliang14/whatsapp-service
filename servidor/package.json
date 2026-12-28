@@ -1,8 +1,8 @@
 {
   "name": "whatsapp-service-servidor",
-  "version": "3.1.0",
+  "version": "4.0.0",
   "private": true,
-  "description": "API de WhatsApp para el servidor casero: texto y video, QR y cierre de sesion, protegida con clave.",
+  "description": "API de WhatsApp para el servidor casero: varios numeros a la vez, texto y video, QR y cierre de sesion, protegida con clave.",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"

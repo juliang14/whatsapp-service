@@ -7,19 +7,64 @@ por las redes internas de Docker `n8n_default` y `whatsapp_red`, como `http://wh
 Los archivos de la raiz del repo (`server.js`, `serverW.js`) son la version del PC y **no** deben
 subirse al servidor: no piden clave.
 
+## Varios numeros a la vez (version 4)
+
+Cada numero vinculado es una **sesion** con su propio navegador:
+
+- **Numero general** (`whatsapp-service`): el de siempre. Atiende las rutas `/qr`, `/send`,
+  `/logout`... que usa n8n.
+- **Un numero por anfitrion**: eventos-app abre una sesion por cada anfitrion de un evento
+  (`host-<id>`) con las rutas `/sessions/<id>/...`, para que cada invitacion salga del telefono
+  de quien invita. Si ese numero no esta conectado, el envio responde `503`: nunca sale por otro.
+
+El id de una sesion solo admite minusculas, numeros y guiones (hasta 40 caracteres).
+
+Cada numero abierto es un Chromium y ocupa unos cientos de MB de memoria. `MAX_SESSIONS` (4 por
+defecto) limita cuantos hay a la vez; al pasarse, pedir un QR nuevo responde `409` con
+`"full": true`. Un numero que nadie termina de vincular se cierra solo a los 10 minutos.
+
+Al arrancar se vuelven a abrir, de a uno cada 15 segundos, los numeros que ya estaban vinculados.
+
 ## Endpoints
 
 Todos, menos `/status`, piden `Authorization: Bearer <NODE_API_KEY>`.
 
+### Numero general (n8n)
+
 | Metodo y ruta | Para que | Respuesta |
 |---|---|---|
-| `GET /status` | Saber si esta vinculado | `{ "ready": true, "state": "listo" }` |
-| `GET /qr` | QR para vincular (imagen en base64) | `{ "connected": false, "qr": "data:image/png;base64,..." }` |
+| `GET /status` | Saber si esta vinculado | `{ "ready": true, "state": "listo", "sessions": 1 }` |
+| `GET /qr` | Estado y QR para vincular (imagen en base64) | `{ "connected": false, "state": "qr", "qr": "data:image/png;base64,..." }` |
 | `GET /media` | Archivos disponibles para adjuntar | `{ "files": [{ "name": "video.mp4", "sizeMB": 29.6 }] }` |
 | `POST /send` | Enviar texto o texto con adjunto | `{ "success": true, "type": "text" }` |
+| `POST /restart` | Reiniciar la conexion. Con `{ "wipe": true }` borra la vinculacion y pide un QR nuevo | `{ "success": true }` |
 | `POST /logout` | Cerrar la sesion de WhatsApp | `{ "success": true }` |
+| `GET /diagnostico` | Que esta pasando: estado, ultimo error, versiones y ultimos eventos | JSON |
 
-Cuerpo de `POST /send`:
+### Un numero por sesion (eventos-app)
+
+| Metodo y ruta | Para que |
+|---|---|
+| `GET /sessions` | Lista de numeros abiertos y su estado (sin QR): `{ "max": 4, "sessions": [...] }` |
+| `GET /sessions/:id/qr` | Estado y QR de ese numero. Si no estaba abierto, lo abre |
+| `POST /sessions/:id/send` | Enviar por ese numero (mismo cuerpo que `/send`) |
+| `POST /sessions/:id/restart` | Reiniciar ese numero (`{ "wipe": true }` para pedir un QR nuevo) |
+| `POST /sessions/:id/logout` o `DELETE /sessions/:id` | Desconectar: cierra la sesion en WhatsApp, el navegador y borra lo guardado |
+| `GET /sessions/:id/diagnostico` | Diagnostico de ese numero |
+
+`/qr` y `/sessions/:id/qr` devuelven siempre en que va la conexion:
+
+| `state` | Significa |
+|---|---|
+| `apagado` | El numero no esta abierto |
+| `iniciando` | Abriendo WhatsApp Web |
+| `qr` | Hay un codigo para escanear (campo `qr`) |
+| `vinculando` | Codigo leido; cargando los chats (campo `progress`, en %) |
+| `listo` | Conectado (campo `number` con el numero vinculado) |
+
+Tambien traen `seconds` (cuanto lleva en ese estado) y, si algo fallo, `error`.
+
+Cuerpo de `POST /send` y `POST /sessions/:id/send`:
 
 ```json
 { "to": "573001234567", "message": "Hola", "media": "video.mp4" }
@@ -29,6 +74,35 @@ Cuerpo de `POST /send`:
 - `media` (opcional): **nombre** de un archivo de la carpeta de medios (`.mp4`, `.jpg`, `.jpeg`, `.png`, `.pdf`).
   No acepta rutas ni URLs.
 - `mediaMode` (opcional): `auto` (intenta como video y, si falla, como documento), `video` o `document`.
+
+## Si la vinculacion se queda pegada
+
+Desde la 3.1 el servicio se recupera solo:
+
+- La libreria espera a WhatsApp Web hasta `AUTH_TIMEOUT_MS` (3 minutos) en vez de 30 segundos.
+- Un vigilante revisa la pagina cada 10 segundos: si el codigo ya se leyo y la libreria no
+  termino de conectar, lo completa; si nada avanza, reinicia ese numero.
+- Una vinculacion que quedo a medias y falla dos veces se borra y se pide un QR nuevo. Una
+  sesion que alguna vez funciono nunca se borra sola.
+- Un error interno de la libreria ya no tumba el proceso.
+
+Para forzarlo a mano: el boton **Generar un codigo nuevo** de eventos-app, o
+
+```bash
+docker restart whatsapp
+docker logs --tail 100 whatsapp
+```
+
+## Variables
+
+| Variable | Por defecto | Para que |
+|---|---|---|
+| `NODE_API_KEY` | (obligatoria) | Clave del API, 32 caracteres o mas |
+| `MEDIA_HOST_DIR` | `/opt/whatsapp/media` | Carpeta del servidor con los adjuntos |
+| `MAX_MEDIA_MB` | `64` | Tamano maximo de un adjunto |
+| `AUTH_TIMEOUT_MS` | `180000` | Espera a WhatsApp Web al abrir y al vincular |
+| `MAX_SESSIONS` | `4` | Numeros abiertos a la vez (1 a 12) |
+| `GENERAL_SESSION` | `auto` | Numero general: `auto` (abre si ya estaba vinculado o cuando piden su QR), `on` (siempre) u `off` |
 
 ## Carpeta de medios
 
@@ -46,15 +120,16 @@ propio con etiqueta `whatsapp`. En el Environment `produccion` va el secreto `NO
 (el mismo valor que usa la credencial de n8n).
 
 El proyecto de Compose se llama `whatsapp`, igual que el montaje anterior en `/opt/whatsapp`, para
-conservar los volumenes `whatsapp_wa_auth` y `whatsapp_wa_cache`: la sesion vinculada se mantiene.
+conservar los volumenes `whatsapp_wa_auth` y `whatsapp_wa_cache`: las sesiones vinculadas se mantienen.
 
 Para vincular o revisar:
 
 ```bash
-docker logs -f whatsapp        # muestra el QR en texto y "WhatsApp listo"
+docker logs -f whatsapp        # eventos de cada numero; el QR del numero general sale en texto
 ```
 
-Tambien se puede vincular desde eventos-app: **Envio de invitaciones > Conectar WhatsApp**.
+Desde eventos-app se vincula con el boton de WhatsApp de la barra superior: un numero por anfitrion
+y, aparte, el numero general.
 
 ## Correrlo en el PC
 
