@@ -1,0 +1,56 @@
+name: Desplegar WhatsApp
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'servidor/**'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: desplegar-whatsapp
+  cancel-in-progress: false
+
+jobs:
+  desplegar:
+    runs-on: [self-hosted, whatsapp]
+    environment: produccion
+    env:
+      NODE_API_KEY: ${{ secrets.NODE_API_KEY }}
+    defaults:
+      run:
+        working-directory: servidor
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Crear la red interna si no existe
+        run: docker network inspect whatsapp_red >/dev/null 2>&1 || docker network create --internal whatsapp_red
+
+      - name: Armar .env temporal
+        run: |
+          umask 077
+          if [ "${#NODE_API_KEY}" -lt 32 ]; then
+            echo "El secreto NODE_API_KEY debe tener al menos 32 caracteres." >&2
+            exit 1
+          fi
+          printf 'NODE_API_KEY=%s\n' "$NODE_API_KEY" > .env
+
+      - name: Construir y levantar
+        run: docker compose up -d --build
+
+      - name: Verificar que responde
+        run: |
+          for intento in $(seq 1 24); do
+            if docker exec whatsapp node -e "fetch('http://127.0.0.1:3000/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
+              docker exec whatsapp node -e "fetch('http://127.0.0.1:3000/status').then(r=>r.text()).then(console.log)"
+              exit 0
+            fi
+            sleep 5
+          done
+          docker logs --tail=60 whatsapp
+          exit 1
+
+      - name: Borrar .env
+        if: always()
+        run: rm -f .env
