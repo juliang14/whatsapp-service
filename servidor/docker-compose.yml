@@ -16,6 +16,8 @@ services:
       PORT: 3000
       TZ: America/Bogota
       MAX_MEDIA_MB: ${MAX_MEDIA_MB:-64}
+      # Cuanto espera la libreria a WhatsApp Web al abrir y al vincular (ms).
+      AUTH_TIMEOUT_MS: ${AUTH_TIMEOUT_MS:-180000}
     volumes:
       - wa_auth:/app/.wwebjs_auth
       - wa_cache:/app/.wwebjs_cache
