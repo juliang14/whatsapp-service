@@ -4,3 +4,6 @@ node_modules
 dist
 .wwebjs_cache
 .wwebjs_auth
+*.mp4
+servidor/media/*
+!servidor/media/.gitkeep

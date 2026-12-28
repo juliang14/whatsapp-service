@@ -1,0 +1,47 @@
+# API de WhatsApp del servidor casero.
+# El nombre del proyecto se fija en "whatsapp" para conservar los volumenes
+# (y la sesion ya vinculada) del montaje anterior en /opt/whatsapp.
+name: whatsapp
+
+services:
+  whatsapp:
+    build: .
+    container_name: whatsapp
+    restart: unless-stopped
+    # tini como proceso 1: reenvia las senales y recoge los procesos que deja Chromium.
+    init: true
+    stop_grace_period: 20s
+    environment:
+      NODE_API_KEY: ${NODE_API_KEY}
+      PORT: 3000
+      TZ: America/Bogota
+      MAX_MEDIA_MB: ${MAX_MEDIA_MB:-64}
+    volumes:
+      - wa_auth:/app/.wwebjs_auth
+      - wa_cache:/app/.wwebjs_cache
+      # Videos e imagenes que se pueden adjuntar (solo lectura).
+      - ${MEDIA_HOST_DIR:-/opt/whatsapp/media}:/app/media:ro
+    shm_size: 512m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    # Sin "ports": nada queda publicado. Solo lo alcanzan n8n y las apps de whatsapp_red.
+    networks: [n8n, consumidores]
+
+volumes:
+  wa_auth:
+  wa_cache:
+
+networks:
+  # Red de n8n: por aqui llama el flujo de recordatorios y por aqui sale a internet.
+  n8n:
+    external: true
+    name: n8n_default
+  # Red interna para las apps que envian por WhatsApp (eventos-app).
+  # La crea el workflow: docker network create --internal whatsapp_red
+  consumidores:
+    external: true
+    name: whatsapp_red
