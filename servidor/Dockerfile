@@ -12,8 +12,12 @@ ENV PUPPETEER_SKIP_DOWNLOAD=true \
     MEDIA_DIR=/app/media
 
 WORKDIR /app
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+# npm ci instala exactamente las versiones de package-lock.json y comprueba su
+# integridad: un despliegue ya no trae versiones nuevas sin revisar.
+# --omit=optional deja por fuera archiver, unzipper y fs-extra, que whatsapp-web.js
+# solo usa con RemoteAuth (aqui se usa LocalAuth).
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --omit=optional --no-audit --no-fund
 COPY index.js ./
 
 EXPOSE 3000

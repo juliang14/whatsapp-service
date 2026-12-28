@@ -104,6 +104,25 @@ docker logs --tail 100 whatsapp
 | `MAX_SESSIONS` | `4` | Numeros abiertos a la vez (1 a 12) |
 | `GENERAL_SESSION` | `auto` | Numero general: `auto` (abre si ya estaba vinculado o cuando piden su QR), `on` (siempre) u `off` |
 
+## Dependencias
+
+El contenedor se construye con `npm ci`: instala exactamente lo que dice `package-lock.json` y
+falla si no coincide con `package.json`. Las versiones solo cambian cuando se cambia ese archivo.
+
+Para actualizar (por ejemplo, una version nueva de `whatsapp-web.js`):
+
+```bash
+cd servidor
+npm install whatsapp-web.js@latest --package-lock-only   # o: npm update --package-lock-only
+npm audit --omit=optional
+git diff package-lock.json        # revisar que cambio antes de subirlo
+```
+
+No usar `npm audit fix --force`: baja `whatsapp-web.js` a una version vieja que ya no funciona.
+Los avisos de `npm audit` que quedan vienen de `puppeteer` (descarga y descompresion de Chromium,
+proxys por FTP y el protocolo BiDi), codigo que este servicio no ejecuta: usa el Chromium de Debian,
+no descarga nada y habla con el navegador por CDP.
+
 ## Carpeta de medios
 
 En el servidor es `/opt/whatsapp/media` y se monta en solo lectura. Para subir un video desde el PC:
