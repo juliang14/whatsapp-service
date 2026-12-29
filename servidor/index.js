@@ -28,7 +28,7 @@ const QRCode = require('qrcode');
 const qrcodeTerminal = require('qrcode-terminal');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 
-const VERSION = '4.0.2';
+const VERSION = '4.0.3';
 const PORT = Number(process.env.PORT || 3000);
 const API_KEY = process.env.NODE_API_KEY || '';
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || '.wwebjs_auth');
@@ -88,6 +88,9 @@ const SONDEO_MAX_MS = 8000 * ESCALA; // limite para preguntarle algo a la pagina
 const CIERRE_MAX_MS = 15000 * ESCALA; // limite para cerrar Chromium por las buenas
 const INICIO_MAX_MS = (AUTH_TIMEOUT_MS + 30000) * ESCALA; // abrir sin llegar a QR ni a listo
 const VINCULO_MAX_MS = (AUTH_TIMEOUT_MS + 60000) * ESCALA; // QR leido sin llegar a listo
+// Lo que suele durar en pantalla el primer codigo y los siguientes (WhatsApp los va cambiando).
+const QR_PRIMERO_MS = 60000;
+const QR_SIGUIENTES_MS = 20000;
 const QR_VIEJO_MS = 75000 * ESCALA; // un QR sin renovar en este tiempo ya vencio
 const GRACIA_FALLO_MS = 90000 * ESCALA; // tras un error interno, plazo para recuperarse solo
 const COMPLETAR_TRAS_MS = 20000 * ESCALA; // sincronizado sin "listo" durante este tiempo
@@ -358,8 +361,13 @@ class Sesion {
         imagen = null;
       }
       if (!vigente() || this.estado === 'listo') return;
+      // Cuanto dura cada codigo: WhatsApp deja el primero mas tiempo y los siguientes
+      // menos. Con el primer cambio ya se sabe cuanto duran los de esta tanda.
+      const ahora = Date.now();
+      this.qrNumero += 1;
+      if (this.qrNumero > 1 && this.qrEn) this.qrIntervalo = Math.min(Math.max(ahora - this.qrEn, 5000), 120000);
       this.qrDataUrl = imagen;
-      this.qrEn = Date.now();
+      this.qrEn = ahora;
       this.plazoFallo = 0;
       this.sinEmparejarDesde = 0;
       this.fallosSeguidos = 0;
@@ -471,6 +479,8 @@ class Sesion {
     const gen = this.generacion;
     this.qrDataUrl = null;
     this.qrEn = 0;
+    this.qrNumero = 0;
+    this.qrIntervalo = 0;
     this.carga = null;
     this.sondeo = null;
     this.plazoFallo = 0;
@@ -767,7 +777,12 @@ class Sesion {
     }
 
     const r = this.resumen();
-    if (this.estado === 'qr' && this.qrDataUrl) r.qr = this.qrDataUrl;
+    if (this.estado === 'qr' && this.qrDataUrl) {
+      r.qr = this.qrDataUrl;
+      // Para que el panel avise cuando el codigo esta por cambiar (segundos, aproximado).
+      r.qrAge = Math.max(0, Math.round((Date.now() - this.qrEn) / 1000));
+      r.qrLifetime = Math.round((this.qrNumero === 1 ? QR_PRIMERO_MS : this.qrIntervalo || QR_SIGUIENTES_MS) / 1000);
+    }
     return r;
   }
 
