@@ -28,7 +28,7 @@ const QRCode = require('qrcode');
 const qrcodeTerminal = require('qrcode-terminal');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 
-const VERSION = '4.0.1';
+const VERSION = '4.0.2';
 const PORT = Number(process.env.PORT || 3000);
 const API_KEY = process.env.NODE_API_KEY || '';
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || '.wwebjs_auth');
@@ -43,6 +43,30 @@ const GENERAL = 'whatsapp-service';
 // on: se abre siempre al arrancar (como en la version 3). off: nunca.
 const MODO_GENERAL = ['auto', 'on', 'off'].includes(process.env.GENERAL_SESSION) ? process.env.GENERAL_SESSION : 'auto';
 const ID_VALIDO = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+// La libreria espera a WhatsApp Web con waitForFunction de Puppeteer, que por defecto
+// revisa en cada cuadro de animacion. Si la pagina no esta dibujando, esa espera no
+// termina aunque la pagina ya haya arrancado. Con un intervalo fijo no depende de eso.
+function esperasPorIntervalo() {
+  for (const ruta of ['puppeteer-core/internal/api/Realm.js', 'puppeteer-core/lib/cjs/puppeteer/api/Realm.js']) {
+    try {
+      const { Realm } = require(ruta);
+      if (!Realm || typeof Realm.prototype.waitForFunction !== 'function') continue;
+      const original = Realm.prototype.waitForFunction;
+      if (original.porIntervalo) return true;
+      const nueva = function waitForFunction(funcion, opciones = {}, ...resto) {
+        return original.call(this, funcion, { polling: 250, ...opciones }, ...resto);
+      };
+      nueva.porIntervalo = true;
+      Realm.prototype.waitForFunction = nueva;
+      return true;
+    } catch (_) {
+      // Se prueba la siguiente ruta.
+    }
+  }
+  return false;
+}
+const ESPERAS_POR_INTERVALO = esperasPorIntervalo();
 
 function entre(valor, minimo, maximo, porDefecto) {
   const n = Number(valor);
@@ -151,6 +175,10 @@ class Sesion {
     this.fallosDeAuth = 0; // WhatsApp rechazo la sesion guardada
     this.ultimoError = null;
     this.plazoFallo = 0;
+    // Hay una vinculacion a medio hacer (codigo leido): su perfil se conserva al reiniciar.
+    this.vinculoEnCurso = false;
+    // Solo para el diagnostico: el proximo arranque conserva el perfil aunque no este vinculado.
+    this.conservarUnaVez = false;
     this.carga = null;
     this.sondeo = null;
     this.sincronizadoDesde = 0;
@@ -185,6 +213,8 @@ class Sesion {
     if (this.estado === nuevo) return;
     this.estado = nuevo;
     this.desde = Date.now();
+    if (nuevo === 'vinculando') this.vinculoEnCurso = true;
+    if (nuevo === 'qr') this.vinculoEnCurso = false;
     this.anotar(`estado: ${nuevo}${motivo ? ` (${motivo})` : ''}`);
   }
 
@@ -222,10 +252,60 @@ class Sesion {
     }
   }
 
+  // Cierra cualquier Chromium que siga usando el perfil de este numero (no deberia quedar ninguno).
+  cerrarNavegadoresSueltos() {
+    let cerrados = 0;
+    try {
+      for (const pid of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+        let orden = '';
+        try {
+          orden = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+        } catch (_) {
+          continue;
+        }
+        if (orden.split('\0').includes(`--user-data-dir=${this.carpeta}`)) {
+          try {
+            process.kill(Number(pid), 'SIGKILL');
+            cerrados += 1;
+          } catch (_) {
+            // Ya habia terminado.
+          }
+        }
+      }
+    } catch (_) {
+      // Sin /proc (fuera de Linux) no hay nada que revisar.
+    }
+    if (cerrados) this.anotar(`quedaban ${cerrados} procesos de Chromium con el perfil de este numero: cerrados`);
+    return cerrados;
+  }
+
+  // Quita la carpeta del perfil. Si no se deja borrar, se aparta con otro nombre para
+  // que el siguiente arranque empiece limpio de todos modos.
+  quitarPerfil() {
+    if (!this.haySesion()) return true;
+    try {
+      fs.rmSync(this.carpeta, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (_) {
+      // Se intenta apartarla.
+    }
+    if (!this.haySesion()) return true;
+    try {
+      fs.renameSync(this.carpeta, path.join(AUTH_DIR, `descartada-${this.id}-${Date.now()}`));
+      this.anotar('el perfil no se dejo borrar: se aparto para empezar con uno limpio');
+      return true;
+    } catch (e) {
+      this.fallo(`no se pudo quitar el perfil: ${texto(e)}`);
+      return false;
+    }
+  }
+
   // Borra la vinculacion guardada. Solo con su Chromium cerrado.
   borrarSesion() {
     try {
-      fs.rmSync(this.carpeta, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+      this.cerrarNavegadoresSueltos();
+      this.quitarPerfil();
+      this.vinculoEnCurso = false;
       fs.rmSync(this.marca, { force: true });
       // La copia local de WhatsApp Web se comparte: solo se limpia si nadie mas la esta usando.
       const otras = [...sesiones.values()].some((s) => s !== this && !s.detenida);
@@ -249,7 +329,15 @@ class Sesion {
       puppeteer: {
         headless: true,
         executablePath: process.env.CHROME_PATH || undefined,
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          // Ventana siempre igual, sin depender de como quedo guardada en el perfil.
+          '--window-size=1280,900',
+          '--window-position=0,0',
+        ],
       },
     };
 
@@ -393,6 +481,13 @@ class Sesion {
     this.numero = null;
     this.estado = 'iniciando';
     this.desde = Date.now();
+    this.cerrarNavegadoresSueltos();
+    // Un numero que nunca se ha vinculado no tiene nada que conservar, y en la practica
+    // WhatsApp Web no vuelve a mostrar el QR sobre un perfil ya usado: cada intento
+    // empieza con el perfil limpio. Con una vinculacion a medio hacer si se conserva.
+    const conservar = this.sesionYaFunciono() || this.vinculoEnCurso || this.conservarUnaVez;
+    this.conservarUnaVez = false;
+    if (!conservar && this.haySesion()) this.quitarPerfil();
     this.anotar(`estado: iniciando (cliente ${gen}${this.haySesion() ? ', con sesion guardada' : ', sin sesion'})`);
     this.limpiarBloqueos();
 
@@ -687,15 +782,23 @@ class Sesion {
       page: this.sondeo,
       versions: { service: VERSION, library: versionLibreria(), whatsappWeb: this.versionWeb, node: process.version },
       authTimeoutMs: AUTH_TIMEOUT_MS,
+      intervalWaits: ESPERAS_POR_INTERVALO,
       sessions: { open: sesiones.size, max: MAX_SESIONES },
       log: this.bitacora,
     };
   }
 
-  reiniciar(borrar) {
+  reiniciar(borrar, conservar) {
     this.vistaEn = Date.now();
     this.anotar(`reinicio pedido desde el panel${borrar ? ' (borrando la sesion)' : ''}`);
     this.fallosSeguidos = 0;
+    if (conservar && !borrar) this.conservarUnaVez = true;
+    // Si habia un reinicio en espera (tras varios fallos puede tardar minutos), no se
+    // espera: el pedido a mano actua de inmediato.
+    if (this.reinicio) {
+      clearTimeout(this.reinicio);
+      this.reinicio = null;
+    }
     this.programarReinicio({ motivo: 'pedido desde el panel', borrar, ms: 300 * ESCALA });
   }
 
@@ -753,7 +856,7 @@ class Sesion {
 /* ---------- Administracion de sesiones ---------- */
 
 // Devuelve la sesion; si no existe y se pide crear, la abre (si queda cupo).
-function sesion(id, crear) {
+function sesion(id, crear, conservarPerfil = false) {
   const existente = sesiones.get(id);
   if (existente || !crear) return existente || null;
   if (apagando) return null;
@@ -767,6 +870,7 @@ function sesion(id, crear) {
   }
 
   const nueva = new Sesion(id);
+  nueva.conservarUnaVez = conservarPerfil;
   sesiones.set(id, nueva);
   nueva.arrancar();
   return nueva;
@@ -799,6 +903,11 @@ function abrirGuardadas() {
     nombres = [];
   }
 
+  // Perfiles que no se dejaron borrar en su momento.
+  for (const nombre of nombres.filter((n) => n.startsWith('descartada-'))) {
+    fs.rmSync(path.join(AUTH_DIR, nombre), { recursive: true, force: true });
+  }
+
   const ids = nombres
     .filter((n) => n.startsWith('session-'))
     .map((n) => n.slice('session-'.length))
@@ -826,7 +935,7 @@ function abrirGuardadas() {
   [...new Set(pendientes)].slice(0, MAX_SESIONES).forEach((id, indice) => {
     setTimeout(() => {
       try {
-        if (!apagando) sesion(id, true);
+        if (!apagando) sesion(id, true, true);
       } catch (e) {
         console.error(`[${id}] no se pudo abrir: ${texto(e)}`);
       }
@@ -944,9 +1053,10 @@ function verDiagnostico(req, res) {
 // Reinicia la conexion. Con { "wipe": true } ademas borra la vinculacion guardada.
 function reiniciar(req, res) {
   const borrar = !!(req.body && req.body.wipe === true);
+  const conservar = !!(req.body && req.body.keep === true); // solo lo usa el diagnostico
   try {
     const s = sesion(req.sesionId, true);
-    if (s) s.reiniciar(borrar);
+    if (s) s.reiniciar(borrar, conservar);
     res.json({
       success: true,
       message: borrar ? 'Se borro la vinculacion. En un momento sale un codigo nuevo.' : 'Reiniciando la conexion.',
@@ -998,6 +1108,7 @@ app.get('/status', (req, res) => {
     state: s ? s.estado : 'apagado',
     seconds: s ? Math.round((Date.now() - s.desde) / 1000) : 0,
     sessions: sesiones.size,
+    version: VERSION,
   });
 });
 
@@ -1073,7 +1184,7 @@ process.on('unhandledRejection', (razon) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`WhatsApp service ${VERSION} en puerto ${PORT} (hasta ${MAX_SESIONES} numeros, general: ${MODO_GENERAL})`);
+  console.log(`WhatsApp service ${VERSION} en puerto ${PORT} (hasta ${MAX_SESIONES} numeros, general: ${MODO_GENERAL}, esperas por intervalo: ${ESPERAS_POR_INTERVALO ? 'si' : 'no'})`);
 });
 abrirGuardadas();
 const limpieza = setInterval(cerrarInactivas, REVISION_MS * 3);
