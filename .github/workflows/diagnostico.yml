@@ -1,0 +1,55 @@
+name: Diagnostico de WhatsApp
+
+# Dice, sin entrar al servidor, por que un numero no llega al QR: recursos, salida a
+# internet, WhatsApp Web en un Chromium aparte y un numero de prueba por el servicio.
+# El repo es publico y estos registros tambien: aqui no se imprime la clave, ni el QR,
+# ni numeros de telefono.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/diagnostico.yml'
+      - 'diagnostico/**'
+
+concurrency:
+  group: diagnostico-whatsapp
+  cancel-in-progress: false
+
+jobs:
+  diagnostico:
+    runs-on: [self-hosted, whatsapp]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Contenedor y recursos
+        run: |
+          set +e
+          docker ps --filter name=whatsapp --format '{{.Names}} | {{.Status}} | {{.Image}}'
+          docker exec whatsapp node -e "console.log('node', process.version, '| whatsapp-web.js', require('whatsapp-web.js/package.json').version, '| puppeteer', require('puppeteer/package.json').version)"
+          docker exec whatsapp chromium --version
+          echo "servidor: $(nproc) nucleos | $(uptime | sed 's/.*load average/carga/') | hora $(date -u +%FT%TZ)"
+          free -m | sed -n '1,3p'
+          docker stats --no-stream --format 'contenedor: cpu {{.CPUPerc}} | memoria {{.MemUsage}} | procesos {{.PIDs}}' whatsapp
+          echo "procesos de Chromium en el contenedor: $(docker top whatsapp -eo args | grep -c '[c]hromium')"
+          docker exec whatsapp sh -c 'du -sh /app/.wwebjs_auth/* /app/.wwebjs_cache 2>/dev/null | tail -12'
+
+      - name: Numeros abiertos en el servicio
+        run: docker exec -i whatsapp node - < diagnostico/sesiones.js || true
+
+      - name: Salida a internet desde el contenedor
+        run: |
+          docker exec whatsapp node -e "const t=Date.now();fetch('https://web.whatsapp.com/',{redirect:'manual'}).then(async r=>{const b=await r.text();console.log('web.whatsapp.com ->',r.status,'|',b.length,'bytes |',Date.now()-t,'ms')}).catch(e=>console.log('web.whatsapp.com -> ERROR',e.message,e.cause&&e.cause.code))" || true
+
+      - name: WhatsApp Web en un Chromium aparte, como lo abre la libreria
+        run: timeout 180 docker exec -i whatsapp node - libreria < diagnostico/pagina.js || true
+
+      - name: WhatsApp Web en un Chromium aparte, sin cambiarle nada
+        run: timeout 180 docker exec -i whatsapp node - chromium < diagnostico/pagina.js || true
+
+      - name: Numero de prueba por el servicio
+        run: timeout 330 docker exec -i whatsapp node - probar < diagnostico/sesiones.js || true
+
+      - name: Ultimos eventos del servicio
+        run: docker logs --tail 600 whatsapp 2>&1 | grep -E '^\[20[0-9]{2}-' | tail -40 || true
