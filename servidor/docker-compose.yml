@@ -16,6 +16,7 @@ services:
       PORT: 3000
       TZ: America/Bogota
       MAX_MEDIA_MB: ${MAX_MEDIA_MB:-64}
+      VIDEO_MAX_MB: ${VIDEO_MAX_MB:-16}
       # Cuanto espera la libreria a WhatsApp Web al abrir y al vincular (ms).
       AUTH_TIMEOUT_MS: ${AUTH_TIMEOUT_MS:-180000}
       # Cuantos numeros pueden estar abiertos a la vez. Cada uno es un navegador
@@ -28,6 +29,8 @@ services:
       - wa_cache:/app/.wwebjs_cache
       # Videos e imagenes que se pueden adjuntar (solo lectura).
       - ${MEDIA_HOST_DIR:-/opt/whatsapp/media}:/app/media:ro
+      # Adjuntos que sube la aplicacion (el video o la imagen de cada evento)
+      - wa_media:/app/media-subidos
     shm_size: 512m
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -41,6 +44,7 @@ services:
 volumes:
   wa_auth:
   wa_cache:
+  wa_media:
 
 networks:
   # Red de n8n: por aqui llama el flujo de recordatorios y por aqui sale a internet.

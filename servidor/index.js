@@ -23,12 +23,13 @@ require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
 const express = require('express');
 const QRCode = require('qrcode');
 const qrcodeTerminal = require('qrcode-terminal');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 
-const VERSION = '4.0.3';
+const VERSION = '4.1.0';
 const PORT = Number(process.env.PORT || 3000);
 const API_KEY = process.env.NODE_API_KEY || '';
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || '.wwebjs_auth');
@@ -36,6 +37,17 @@ const CACHE_DIR = path.resolve(process.env.CACHE_DIR || '.wwebjs_cache');
 const MEDIA_DIR = path.resolve(process.env.MEDIA_DIR || 'media');
 const MAX_MEDIA_MB = Number(process.env.MAX_MEDIA_MB || 64);
 const EXTENSIONES = new Set(['.mp4', '.jpg', '.jpeg', '.png', '.pdf']);
+
+// Adjuntos que sube la aplicacion (el video o la imagen de cada evento). Van en una
+// carpeta aparte de MEDIA_DIR, que es la de los archivos copiados a mano y es de solo lectura.
+const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR || 'media-subidos');
+const EXT_SUBIDA = new Set(['.mp4', '.mov', '.m4v', '.jpg', '.jpeg', '.png', '.pdf']);
+const EXT_VIDEO = new Set(['.mp4', '.mov', '.m4v']);
+const NOMBRE_SUBIDA = /^[a-z0-9][a-z0-9_-]{0,60}\.[a-z0-9]{2,4}$/;
+// Un video se deja como lo reproduce WhatsApp dentro del chat: MP4 con H.264 y AAC,
+// de 1280 px por el lado largo como mucho y sin pasar de este peso.
+const VIDEO_MAX_MB = Number(process.env.VIDEO_MAX_MB || 16);
+const VIDEO_LADO = 1280;
 
 // La sesion de siempre: conserva su carpeta y su nombre para no perder lo vinculado.
 const GENERAL = 'whatsapp-service';
@@ -972,42 +984,331 @@ function autorizado(req, res, next) {
   next();
 }
 
-function listarMedios() {
+/* === ADJUNTOS === */
+
+// Videos que se estan convirtiendo o que no se pudieron convertir: nombre final -> estado
+const preparando = new Map();
+const colaVideos = [];
+let convirtiendo = null; // { nombre, hijo }
+
+function archivosDe(carpeta, extensiones) {
   let nombres = [];
   try {
-    nombres = fs.readdirSync(MEDIA_DIR);
+    nombres = fs.readdirSync(carpeta);
   } catch (_) {
     return [];
   }
   return nombres
-    .filter((n) => EXTENSIONES.has(path.extname(n).toLowerCase()))
+    .filter((n) => !n.startsWith('.') && extensiones.has(path.extname(n).toLowerCase()))
     .map((n) => {
-      const info = fs.statSync(path.join(MEDIA_DIR, n));
-      return info.isFile() ? { name: n, sizeMB: Number((info.size / 1048576).toFixed(2)) } : null;
+      try {
+        const info = fs.statSync(path.join(carpeta, n));
+        return info.isFile() ? { name: n, sizeMB: Number((info.size / 1048576).toFixed(2)), state: 'listo' } : null;
+      } catch (_) {
+        return null;
+      }
     })
-    .filter(Boolean)
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .filter(Boolean);
+}
+
+function listarMedios() {
+  const porNombre = new Map();
+  for (const f of archivosDe(MEDIA_DIR, EXTENSIONES)) porNombre.set(f.name, f);
+  for (const f of archivosDe(UPLOAD_DIR, EXTENSIONES)) porNombre.set(f.name, { ...f, uploaded: true });
+  for (const [nombre, e] of preparando) {
+    porNombre.set(nombre, { name: nombre, sizeMB: 0, state: e.estado, uploaded: true, ...(e.error ? { error: e.error } : {}) });
+  }
+  return [...porNombre.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function resolverMedio(nombre) {
-  if (typeof nombre !== 'string' || nombre === '' || path.basename(nombre) !== nombre) {
+  if (typeof nombre !== 'string' || nombre === '' || path.basename(nombre) !== nombre || nombre.startsWith('.')) {
     return { error: 'media debe ser solo el nombre de un archivo de la carpeta de medios.' };
   }
   if (!EXTENSIONES.has(path.extname(nombre).toLowerCase())) {
     return { error: 'Tipo de archivo no permitido.' };
   }
-  const ruta = path.join(MEDIA_DIR, nombre);
-  let info;
-  try {
-    info = fs.statSync(ruta);
-  } catch (_) {
-    return { error: `El archivo no existe en la carpeta de medios: ${nombre}` };
+  const pendiente = preparando.get(nombre);
+  if (pendiente) {
+    return pendiente.estado === 'convirtiendo'
+      ? { error: 'El video todavia se esta preparando. Intenta en un momento.', codigo: 409 }
+      : { error: `El video no se pudo preparar: ${pendiente.error}`, codigo: 409 };
   }
-  if (!info.isFile()) return { error: 'media no es un archivo.' };
+  let ruta = null;
+  let info = null;
+  for (const carpeta of [UPLOAD_DIR, MEDIA_DIR]) {
+    try {
+      const i = fs.statSync(path.join(carpeta, nombre));
+      if (i.isFile()) {
+        ruta = path.join(carpeta, nombre);
+        info = i;
+        break;
+      }
+    } catch (_) {}
+  }
+  if (!ruta) return { error: `El archivo no existe en la carpeta de medios: ${nombre}` };
   if (info.size > MAX_MEDIA_MB * 1048576) {
     return { error: `El archivo supera el limite de ${MAX_MEDIA_MB} MB.` };
   }
-  return { ruta, firma: `${nombre}:${info.size}:${info.mtimeMs}` };
+  return { ruta, firma: `${ruta}:${info.size}:${info.mtimeMs}` };
+}
+
+function quitar(ruta) {
+  try {
+    fs.rmSync(ruta, { force: true });
+  } catch (_) {}
+}
+
+function ejecutar(programa, argumentos, alCrear) {
+  return new Promise((resolve, reject) => {
+    const hijo = execFile(programa, argumentos, { maxBuffer: 8 * 1048576 }, (error, salida, errores) => {
+      if (error) {
+        error.detalle = String(errores || '').trim().split('\n').slice(-2).join(' ');
+        return reject(error);
+      }
+      resolve(salida);
+    });
+    if (alCrear) alCrear(hijo);
+  });
+}
+
+// Que trae el archivo: codecs, tamano de imagen y duracion. null si no hay con que revisarlo.
+async function revisarVideo(ruta) {
+  let salida;
+  try {
+    salida = await ejecutar('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', ruta]);
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    return { valido: false };
+  }
+  let datos;
+  try {
+    datos = JSON.parse(salida);
+  } catch (_) {
+    return { valido: false };
+  }
+  const pistas = datos.streams || [];
+  const video = pistas.find((p) => p.codec_type === 'video' && !(p.disposition && p.disposition.attached_pic));
+  const audio = pistas.find((p) => p.codec_type === 'audio');
+  if (!video) return { valido: false };
+  return {
+    valido: true,
+    contenedor: String((datos.format && datos.format.format_name) || ''),
+    video: video.codec_name,
+    pixeles: video.pix_fmt,
+    ancho: Number(video.width) || 0,
+    alto: Number(video.height) || 0,
+    audio: audio ? audio.codec_name : null,
+    segundos: Number(datos.format && datos.format.duration) || 0,
+  };
+}
+
+// Ya esta como lo reproduce WhatsApp dentro del chat?
+function reproducible(v, extension, bytes) {
+  return extension === '.mp4' && v.contenedor.includes('mp4') && v.video === 'h264' && v.pixeles === 'yuv420p' &&
+    (v.audio === null || v.audio === 'aac') && Math.max(v.ancho, v.alto) <= VIDEO_LADO && bytes <= VIDEO_MAX_MB * 1048576;
+}
+
+function argumentosVideo(entrada, salida, lado, kbps) {
+  const calidad = kbps
+    ? ['-b:v', `${kbps}k`, '-maxrate', `${kbps}k`, '-bufsize', `${kbps * 2}k`]
+    : ['-crf', '26'];
+  return [
+    '-y', '-v', 'error', '-i', entrada, '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'main', '-pix_fmt', 'yuv420p', ...calidad,
+    '-vf', `scale=w='min(${lado},iw)':h='min(${lado},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2`,
+    '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-movflags', '+faststart', '-threads', '2', '-f', 'mp4', salida,
+  ];
+}
+
+async function convertir(trabajo) {
+  const { nombre, entrada, segundos } = trabajo;
+  const salida = path.join(UPLOAD_DIR, `.salida-${nombre}`);
+  const correr = (args) => ejecutar('ffmpeg', args, (hijo) => { if (convirtiendo) convirtiendo.hijo = hijo; });
+  const inicio = Date.now();
+  try {
+    await correr(argumentosVideo(entrada, salida, VIDEO_LADO, 0));
+    // Si aun pesa mas de la cuenta, se repite ajustando la calidad a la duracion
+    if (fs.statSync(salida).size > VIDEO_MAX_MB * 1048576 && segundos > 0) {
+      const kbps = Math.max(250, Math.floor((VIDEO_MAX_MB * 8192 * 0.93) / segundos) - 128);
+      await correr(argumentosVideo(entrada, salida, 960, kbps));
+    }
+    if (trabajo.cancelado) throw new Error('cancelado');
+    fs.renameSync(salida, path.join(UPLOAD_DIR, nombre));
+    preparando.delete(nombre);
+    const mb = (fs.statSync(path.join(UPLOAD_DIR, nombre)).size / 1048576).toFixed(1);
+    console.log(`Video ${nombre} listo: ${mb} MB en ${Math.round((Date.now() - inicio) / 1000)} s`);
+  } catch (e) {
+    quitar(salida);
+    if (apagando) return; // el servicio se esta cerrando: el video se retoma al volver
+    if (trabajo.cancelado) {
+      preparando.delete(nombre);
+    } else {
+      console.error(`No se pudo convertir ${nombre}:`, e.detalle || e.message);
+      preparando.set(nombre, { estado: 'error', error: e.code === 'ENOENT' ? 'el servidor no tiene ffmpeg' : 'el archivo no se pudo convertir' });
+    }
+  } finally {
+    if (!apagando) quitar(entrada);
+  }
+}
+
+async function atenderVideos() {
+  if (convirtiendo) return;
+  const trabajo = colaVideos.shift();
+  if (!trabajo) return;
+  convirtiendo = { nombre: trabajo.nombre, hijo: null, trabajo };
+  try {
+    if (!trabajo.cancelado) await convertir(trabajo);
+    else quitar(trabajo.entrada);
+  } finally {
+    convirtiendo = null;
+    atenderVideos();
+  }
+}
+
+function encolarVideo(nombre, entrada, segundos) {
+  preparando.set(nombre, { estado: 'convirtiendo' });
+  colaVideos.push({ nombre, entrada, segundos, cancelado: false });
+  atenderVideos();
+}
+
+// Deja de convertir un video (porque lo reemplazaron o lo borraron)
+function cancelarVideo(nombre) {
+  for (const t of colaVideos) if (t.nombre === nombre) t.cancelado = true;
+  if (convirtiendo && convirtiendo.nombre === nombre) {
+    if (convirtiendo.trabajo) convirtiendo.trabajo.cancelado = true;
+    if (convirtiendo.hijo) convirtiendo.hijo.kill('SIGKILL');
+  }
+  preparando.delete(nombre);
+}
+
+// Al arrancar: los videos que quedaron a medio convertir se retoman
+function retomarVideos() {
+  let nombres = [];
+  try {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    nombres = fs.readdirSync(UPLOAD_DIR);
+  } catch (e) {
+    console.warn('No se puede usar la carpeta de adjuntos subidos:', e.message);
+    return;
+  }
+  for (const n of nombres) {
+    if (n.startsWith('.salida-') || n.startsWith('.entrada-')) quitar(path.join(UPLOAD_DIR, n));
+    const m = /^\.pendiente-(.+)\.[a-z0-9]+$/.exec(n);
+    if (m) encolarVideo(`${m[1]}.mp4`, path.join(UPLOAD_DIR, n), 0);
+  }
+}
+
+function quitarSubido(base) {
+  cancelarVideo(`${base}.mp4`);
+  let nombres = [];
+  try {
+    nombres = fs.readdirSync(UPLOAD_DIR);
+  } catch (_) {}
+  for (const n of nombres) {
+    const sin = n.replace(/^\.pendiente-/, '');
+    if (sin.slice(0, sin.length - path.extname(sin).length) === base) quitar(path.join(UPLOAD_DIR, n));
+  }
+  medioEnMemoria = { firma: null, media: null };
+}
+
+// PUT /media/<nombre>: el cuerpo es el archivo tal cual. Un video se revisa y, si no
+// esta en el formato que WhatsApp reproduce, se convierte sin hacer esperar la respuesta.
+function subirMedio(req, res) {
+  const nombre = String(req.params.name || '');
+  const extension = path.extname(nombre);
+  if (!NOMBRE_SUBIDA.test(nombre) || !EXT_SUBIDA.has(extension)) {
+    return res.status(400).json({ error: 'Nombre o tipo de archivo no permitido.' });
+  }
+  const limite = MAX_MEDIA_MB * 1048576;
+  if (Number(req.headers['content-length'] || 0) > limite) {
+    return res.status(413).json({ error: `El archivo supera el limite de ${MAX_MEDIA_MB} MB.` });
+  }
+  try {
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  } catch (e) {
+    return res.status(500).json({ error: 'El servidor no tiene donde guardar adjuntos.' });
+  }
+
+  const base = nombre.slice(0, nombre.length - extension.length);
+  const temporal = path.join(UPLOAD_DIR, `.entrada-${crypto.randomBytes(6).toString('hex')}${extension}`);
+  const archivo = fs.createWriteStream(temporal);
+  let bytes = 0;
+  let cerrado = false;
+  const fallar = (codigo, mensaje) => {
+    if (cerrado) return;
+    cerrado = true;
+    req.unpipe(archivo);
+    archivo.destroy();
+    quitar(temporal);
+    if (!res.headersSent) res.status(codigo).json({ error: mensaje });
+    req.resume();
+  };
+
+  req.on('data', (parte) => {
+    bytes += parte.length;
+    if (bytes > limite) fallar(413, `El archivo supera el limite de ${MAX_MEDIA_MB} MB.`);
+  });
+  req.on('aborted', () => fallar(400, 'La subida se interrumpio.'));
+  req.on('error', () => fallar(400, 'La subida se interrumpio.'));
+  archivo.on('error', (e) => {
+    console.error('No se pudo guardar el adjunto:', e.message);
+    fallar(500, 'No se pudo guardar el archivo.');
+  });
+  archivo.on('finish', async () => {
+    if (cerrado) return;
+    cerrado = true;
+    try {
+      if (bytes === 0) {
+        quitar(temporal);
+        return res.status(400).json({ error: 'El archivo llego vacio.' });
+      }
+      if (!EXT_VIDEO.has(extension)) {
+        quitarSubido(base);
+        fs.renameSync(temporal, path.join(UPLOAD_DIR, nombre));
+        console.log(`Adjunto ${nombre} guardado (${(bytes / 1048576).toFixed(1)} MB)`);
+        return res.status(201).json({ success: true, name: nombre, state: 'listo' });
+      }
+
+      const final = `${base}.mp4`;
+      const v = await revisarVideo(temporal);
+      if (v && !v.valido) {
+        quitar(temporal);
+        return res.status(415).json({ error: 'El archivo no es un video que se pueda leer.' });
+      }
+      if (v === null && extension !== '.mp4') {
+        quitar(temporal);
+        return res.status(415).json({ error: 'El servidor no puede convertir videos: sube un MP4.' });
+      }
+      quitarSubido(base);
+      if (v === null || reproducible(v, extension, bytes)) {
+        fs.renameSync(temporal, path.join(UPLOAD_DIR, final));
+        console.log(`Video ${final} guardado tal cual (${(bytes / 1048576).toFixed(1)} MB)`);
+        return res.status(201).json({ success: true, name: final, state: 'listo', checked: v !== null });
+      }
+      const pendiente = path.join(UPLOAD_DIR, `.pendiente-${base}${extension}`);
+      fs.renameSync(temporal, pendiente);
+      console.log(`Video ${final}: llega en ${v.video}/${v.audio || 'sin audio'} ${v.ancho}x${v.alto}, ${(bytes / 1048576).toFixed(1)} MB; se convierte`);
+      encolarVideo(final, pendiente, v.segundos);
+      res.status(202).json({ success: true, name: final, state: 'convirtiendo' });
+    } catch (e) {
+      quitar(temporal);
+      console.error('No se pudo guardar el adjunto:', e.message);
+      if (!res.headersSent) res.status(500).json({ error: 'No se pudo guardar el archivo.' });
+    }
+  });
+  req.pipe(archivo);
+}
+
+// DELETE /media/<nombre>: solo los que subio la aplicacion
+function borrarMedio(req, res) {
+  const nombre = String(req.params.name || '');
+  const extension = path.extname(nombre);
+  if (!NOMBRE_SUBIDA.test(nombre) || !EXT_SUBIDA.has(extension)) {
+    return res.status(400).json({ error: 'Nombre o tipo de archivo no permitido.' });
+  }
+  quitarSubido(nombre.slice(0, nombre.length - extension.length));
+  res.json({ success: true });
 }
 
 // Se guarda el ultimo archivo leido para no releerlo en cada destinatario.
@@ -1096,7 +1397,7 @@ async function enviar(req, res) {
   let medio = null;
   if (cuerpo.media) {
     medio = resolverMedio(cuerpo.media);
-    if (medio.error) return res.status(400).json({ error: medio.error });
+    if (medio.error) return res.status(medio.codigo || 400).json({ error: medio.error });
   }
 
   const s = sesion(req.sesionId, false);
@@ -1132,6 +1433,9 @@ app.get('/media', autorizado, (req, res) => {
 });
 
 // Sesion general: las rutas de siempre (las que usa n8n).
+app.put('/media/:name', autorizado, subirMedio);
+app.delete('/media/:name', autorizado, borrarMedio);
+
 app.get('/qr', autorizado, general, verQr);
 app.get('/diagnostico', autorizado, general, verDiagnostico);
 app.post('/restart', autorizado, general, reiniciar);
@@ -1201,6 +1505,7 @@ process.on('unhandledRejection', (razon) => {
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`WhatsApp service ${VERSION} en puerto ${PORT} (hasta ${MAX_SESIONES} numeros, general: ${MODO_GENERAL}, esperas por intervalo: ${ESPERAS_POR_INTERVALO ? 'si' : 'no'})`);
 });
+retomarVideos();
 abrirGuardadas();
 const limpieza = setInterval(cerrarInactivas, REVISION_MS * 3);
 
@@ -1209,6 +1514,7 @@ async function apagar(codigo) {
   if (apagando) return;
   apagando = true;
   clearInterval(limpieza);
+  if (convirtiendo && convirtiendo.hijo) convirtiendo.hijo.kill('SIGKILL');
   await Promise.all(
     [...sesiones.values()].map((s) => {
       clearInterval(s.vigilante);

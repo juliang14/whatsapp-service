@@ -35,7 +35,9 @@ Todos, menos `/status`, piden `Authorization: Bearer <NODE_API_KEY>`.
 |---|---|---|
 | `GET /status` | Saber si esta vinculado | `{ "ready": true, "state": "listo", "sessions": 1 }` |
 | `GET /qr` | Estado y QR para vincular (imagen en base64) | `{ "connected": false, "state": "qr", "qr": "data:image/png;base64,..." }` |
-| `GET /media` | Archivos disponibles para adjuntar | `{ "files": [{ "name": "video.mp4", "sizeMB": 29.6 }] }` |
+| `GET /media` | Archivos disponibles para adjuntar | `{ "files": [{ "name": "video.mp4", "sizeMB": 29.6, "state": "listo" }] }` |
+| `PUT /media/<nombre>` | Subir un adjunto (el cuerpo es el archivo). Lo usa la aplicacion | `{ "success": true, "name": "evento-3.mp4", "state": "convirtiendo" }` |
+| `DELETE /media/<nombre>` | Borrar un adjunto subido | `{ "success": true }` |
 | `POST /send` | Enviar texto o texto con adjunto | `{ "success": true, "type": "text" }` |
 | `POST /restart` | Reiniciar la conexion. Con `{ "wipe": true }` borra la vinculacion y pide un QR nuevo | `{ "success": true }` |
 | `POST /logout` | Cerrar la sesion de WhatsApp | `{ "success": true }` |
@@ -111,6 +113,7 @@ docker exec whatsapp node -e "const h={headers:{Authorization:'Bearer '+process.
 | `NODE_API_KEY` | (obligatoria) | Clave del API, 32 caracteres o mas |
 | `MEDIA_HOST_DIR` | `/opt/whatsapp/media` | Carpeta del servidor con los adjuntos |
 | `MAX_MEDIA_MB` | `64` | Tamano maximo de un adjunto |
+| `VIDEO_MAX_MB` | `16` | Peso al que se deja un video subido para que se reproduzca en el chat |
 | `AUTH_TIMEOUT_MS` | `180000` | Espera a WhatsApp Web al abrir y al vincular |
 | `MAX_SESSIONS` | `4` | Numeros abiertos a la vez (1 a 12) |
 | `GENERAL_SESSION` | `auto` | Numero general: `auto` (abre si ya estaba vinculado o cuando piden su QR), `on` (siempre) u `off` |
@@ -142,6 +145,19 @@ En el servidor es `/opt/whatsapp/media` y se monta en solo lectura. Para subir u
 scp video.mp4 root@192.168.0.186:/root/          # en el PC
 pct push 100 /root/video.mp4 /opt/whatsapp/media/video.mp4   # en pve
 ```
+
+### Adjuntos que sube la aplicacion
+
+`PUT /media/<nombre>` guarda el archivo en un volumen aparte (`wa_media`, en `/app/media-subidos`);
+la carpeta de arriba sigue siendo de solo lectura. El nombre lo decide la aplicacion (`evento-<id>.<ext>`):
+solo minusculas, numeros, guion y guion bajo, con extension `.mp4`, `.mov`, `.m4v`, `.jpg`, `.jpeg`,
+`.png` o `.pdf`.
+
+Un video se revisa con `ffprobe`. Si ya es MP4 con H.264 y AAC, de 1280 px o menos por el lado largo y no
+pasa de `VIDEO_MAX_MB`, queda listo de una vez. Si no (HEVC de iPhone, `.mov`, muy grande), se convierte con
+`ffmpeg` sin hacer esperar la respuesta: mientras tanto aparece en `GET /media` con `state: "convirtiendo"` y
+un envio con ese archivo responde 409. Se convierte un video a la vez; si el servicio se reinicia a medias,
+lo retoma al volver. El resultado siempre se llama `<nombre>.mp4`.
 
 ## Despliegue
 

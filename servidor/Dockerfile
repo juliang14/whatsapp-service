@@ -1,15 +1,18 @@
 FROM node:22-bookworm-slim
 
 # Chromium de Debian: whatsapp-web.js lo necesita y trae los codecs para enviar video.
+# ffmpeg: deja los videos que sube la aplicacion en MP4 H.264/AAC, que es lo que
+# WhatsApp reproduce dentro del chat.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      chromium fonts-liberation fonts-noto-color-emoji ca-certificates \
+      chromium ffmpeg fonts-liberation fonts-noto-color-emoji ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PUPPETEER_SKIP_DOWNLOAD=true \
     CHROME_PATH=/usr/bin/chromium \
     NODE_ENV=production \
     AUTH_DIR=/app/.wwebjs_auth \
-    MEDIA_DIR=/app/media
+    MEDIA_DIR=/app/media \
+    UPLOAD_DIR=/app/media-subidos
 
 WORKDIR /app
 # npm ci instala exactamente las versiones de package-lock.json y comprueba su
